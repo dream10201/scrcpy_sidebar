@@ -84,34 +84,18 @@ let lastFlexResize = { width: 0, height: 0 };
 let flexResizeTimer: number | undefined;
 let firstQueuedPacketAt = 0;
 let bufferTimer: number | undefined;
-let touchpadDragPoint: { x: number; y: number } | undefined;
-let touchpadDragStartPoint: { x: number; y: number } | undefined;
-let touchpadMoveFrame: number | undefined;
-let touchpadQueuedVideoDeltaX = 0;
-let touchpadQueuedVideoDeltaY = 0;
-let touchpadDragLastAt = 0;
-let touchpadDragEndTimer: number | undefined;
-let touchpadDragAccumulatedX = 0;
-let touchpadDragAccumulatedY = 0;
-let touchpadMomentumSuppressUntil = 0;
-let touchpadFlingInProgress = false;
-let touchpadLastGestureEndAt = 0;
-
-const touchpadDragEndDelayMs = 70;
-const touchpadHorizontalEndDelayMs = 28;
-const touchpadDragRestartGapMs = 140;
-const touchpadDragStartThresholdPx = 10;
-const touchpadMaxMoveStepPx = 42;
-const touchpadMomentumTailThresholdPx = 6;
-const touchpadMomentumTailWindowMs = 450;
-const touchpadHorizontalAccumulateGapMs = 140;
-const touchpadMomentumSuppressMs = 220;
-const touchpadFlingThresholdPx = 48;
-const touchpadFlingVerticalRatio = 0.35;
-const touchpadFlingSuppressMs = 850;
-const touchpadHorizontalIntentRatio = 1.25;
-const touchpadVerticalIntentRatio = 1.15;
-const touchpadVerticalDamping = 0.82;
+const wheelGestureGapMs = 140;
+const wheelThresholdPx = 4;
+const wheelPixelsPerStep = 100;
+const maxWheelStepsPerFrame = 3;
+let verticalWheelActive = false;
+let lastWheelAt = 0;
+let wheelX = 0;
+let wheelY = 0;
+let wheelFrame: number | undefined;
+let swipeTimer: number | undefined;
+let swipePoint: { x: number; y: number } | undefined;
+let suppressHorizontalUntil = 0;
 
 const specialKeyboardMap: Record<string, string> = {
   Enter: "Enter",
@@ -252,6 +236,7 @@ function setPage(page: "player" | "settings"): void {
   playerPage.classList.toggle("active", page === "player");
   settingsPage.classList.toggle("active", page === "settings");
   if (page === "settings") {
+    resetWheel();
     saveStatus.textContent = currentStream ? "修改画质或设备行为将自动重连" : "";
     document.querySelector<HTMLButtonElement>("#backToPlayerBtn")!.focus();
   } else {
@@ -274,7 +259,7 @@ function disposeDecoder(): void {
   metrics.textContent = "— FPS";
   deviceSub.textContent = "";
   activePointerId = undefined;
-  resetTouchpadDragState();
+  resetWheel();
   packetQueue.length = 0;
   decodeLoopRunning = false;
   droppedPackets = 0;
@@ -370,6 +355,7 @@ function startStream(payload: StreamStartPayload): void {
     if (currentStream !== payload || (width === videoWidth && height === videoHeight)) {
       return;
     }
+    resetWheel();
     videoWidth = width;
     videoHeight = height;
     deviceSub.textContent = `${width} × ${height}`;
@@ -480,23 +466,6 @@ function sendPointer(phase: "down" | "move" | "up", event: PointerEvent): void {
   });
 }
 
-function normalizeWheelDelta(event: WheelEvent): { deltaX: number; deltaY: number } {
-  const deltaModeScale =
-    event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40 :
-    event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 800 :
-    1;
-  const deltaX = event.deltaX * deltaModeScale;
-  const deltaY = event.deltaY * deltaModeScale;
-  return { deltaX, deltaY };
-}
-
-function clampCanvasPoint(point: { x: number; y: number }): { x: number; y: number } {
-  return {
-    x: Math.max(0, Math.min(canvas.width, point.x)),
-    y: Math.max(0, Math.min(canvas.height, point.y)),
-  };
-}
-
 function sendSyntheticPointer(phase: "down" | "move" | "up", point: { x: number; y: number }): void {
   post({
     type: "pointer",
@@ -511,250 +480,129 @@ function sendSyntheticPointer(phase: "down" | "move" | "up", point: { x: number;
   });
 }
 
-function runTouchpadHorizontalFling(startPoint: { x: number; y: number }, direction: number): void {
-  if (touchpadFlingInProgress || !canvas.width || !canvas.height) {
-    return;
+function resetWheel(): void {
+  if (wheelFrame !== undefined) {
+    window.cancelAnimationFrame(wheelFrame);
+    wheelFrame = undefined;
   }
+  if (swipeTimer !== undefined) {
+    window.clearTimeout(swipeTimer);
+    swipeTimer = undefined;
+  }
+  if (swipePoint && currentStream) {
+    sendSyntheticPointer("up", swipePoint);
+  }
+  swipePoint = undefined;
+  suppressHorizontalUntil = 0;
+  verticalWheelActive = false;
+  wheelX = wheelY = 0;
+}
 
-  finishTouchpadDrag();
-  touchpadFlingInProgress = true;
-  touchpadMomentumSuppressUntil = performance.now() + touchpadFlingSuppressMs;
-  touchpadDragLastAt = 0;
+function swipeHorizontally(point: { x: number; y: number }, direction: number): void {
+  suppressHorizontalUntil = performance.now() + 850;
+  const inset = Math.max(2, Math.round(canvas.width * 0.015));
+  const distance = Math.min(canvas.width - inset * 2, Math.round(canvas.width * 0.6));
+  const startX = direction > 0
+    ? Math.min(canvas.width - inset, Math.max(point.x, inset + distance))
+    : Math.max(inset, Math.min(point.x, canvas.width - inset - distance));
+  const y = Math.max(canvas.height * 0.18, Math.min(canvas.height * 0.82, point.y));
+  swipePoint = { x: startX, y };
+  sendSyntheticPointer("down", swipePoint);
 
-  const directionSign = Math.sign(direction || 1);
-  const edgeInset = Math.max(2, Math.round(canvas.width * 0.015));
-  // Anchor the swipe at the cursor when the fixed distance fits, sliding the start
-  // toward the far edge only as much as needed to keep the full travel on screen.
-  const travel = Math.min(canvas.width - edgeInset * 2, Math.round(canvas.width * 0.6));
-  const startX = directionSign > 0
-    ? Math.min(canvas.width - edgeInset, Math.max(startPoint.x, edgeInset + travel))
-    : Math.max(edgeInset, Math.min(startPoint.x, canvas.width - edgeInset - travel));
-  const start = clampCanvasPoint({
-    x: startX,
-    y: Math.max(canvas.height * 0.18, Math.min(canvas.height * 0.82, startPoint.y)),
-  });
-  const end = clampCanvasPoint({
-    x: start.x - directionSign * travel,
-    y: start.y,
-  });
-  const points = [
-    {
-      x: start.x + (end.x - start.x) * 0.42,
-      y: start.y,
-    },
-    {
-      x: start.x + (end.x - start.x) * 0.82,
-      y: start.y,
-    },
-    end,
-  ];
-
-  sendSyntheticPointer("down", start);
+  const steps = [0.42, 0.82, 1];
   let index = 0;
   const step = () => {
-    const point = points[index];
-    if (!point) {
-      sendSyntheticPointer("up", end);
-      touchpadFlingInProgress = false;
-      touchpadLastGestureEndAt = performance.now();
-      resetTouchpadDragState();
+    if (!swipePoint) {
       return;
     }
-    sendSyntheticPointer("move", clampCanvasPoint(point));
-    index += 1;
-    window.setTimeout(step, index === points.length ? 10 : 8);
+    if (index === steps.length) {
+      sendSyntheticPointer("up", swipePoint);
+      swipePoint = undefined;
+      swipeTimer = undefined;
+      return;
+    }
+    swipePoint = { x: startX - direction * distance * steps[index++], y };
+    sendSyntheticPointer("move", swipePoint);
+    swipeTimer = window.setTimeout(step, index === steps.length ? 10 : 8);
   };
-  window.setTimeout(step, 6);
+  swipeTimer = window.setTimeout(step, 6);
 }
 
-function shouldTriggerTouchpadHorizontalFling(deltaX: number, deltaY: number): boolean {
-  if (touchpadDragPoint || touchpadFlingInProgress) {
-    return false;
+function handleWheel(event: WheelEvent): void {
+  if (event.ctrlKey || event.metaKey || !currentStream || canvas.hidden) {
+    return;
   }
-
-  const absX = Math.abs(touchpadDragAccumulatedX + deltaX);
-  const absY = Math.abs(touchpadDragAccumulatedY + deltaY);
-  return absX >= touchpadFlingThresholdPx && absY <= absX * touchpadFlingVerticalRatio;
-}
-
-function flushTouchpadMove(): void {
-  while (touchpadDragPoint && (Math.abs(touchpadQueuedVideoDeltaX) >= 0.5 || Math.abs(touchpadQueuedVideoDeltaY) >= 0.5)) {
-    drainTouchpadMoveStep();
-  }
-}
-
-function drainTouchpadMoveStep(): void {
-  if (!touchpadDragPoint) {
-    touchpadQueuedVideoDeltaX = 0;
-    touchpadQueuedVideoDeltaY = 0;
+  event.preventDefault();
+  if (activePointerId !== undefined || swipePoint) {
     return;
   }
 
-  const magnitude = Math.hypot(touchpadQueuedVideoDeltaX, touchpadQueuedVideoDeltaY);
-  if (magnitude < 0.5) {
-    touchpadQueuedVideoDeltaX = 0;
-    touchpadQueuedVideoDeltaY = 0;
+  const { deltaMode, deltaX, deltaY } = event;
+  if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY) || (!deltaX && !deltaY)) {
     return;
   }
-
-  const scale = Math.min(1, touchpadMaxMoveStepPx / magnitude);
-  const stepX = touchpadQueuedVideoDeltaX * scale;
-  const stepY = touchpadQueuedVideoDeltaY * scale;
-  touchpadQueuedVideoDeltaX -= stepX;
-  touchpadQueuedVideoDeltaY -= stepY;
-  touchpadDragPoint = clampCanvasPoint({
-    x: touchpadDragPoint.x - stepX,
-    y: touchpadDragPoint.y - stepY,
-  });
-  sendSyntheticPointer("move", touchpadDragPoint);
-}
-
-function scheduleTouchpadMove(deltaX: number, deltaY: number): void {
-  touchpadQueuedVideoDeltaX += deltaX;
-  touchpadQueuedVideoDeltaY += deltaY;
-  if (touchpadMoveFrame !== undefined) {
+  const point = mapClientPoint(event.clientX, event.clientY);
+  if (!point) {
     return;
   }
-
-  touchpadMoveFrame = window.requestAnimationFrame(() => {
-    touchpadMoveFrame = undefined;
-    drainTouchpadMoveStep();
-    if (touchpadDragPoint && (Math.abs(touchpadQueuedVideoDeltaX) >= 0.5 || Math.abs(touchpadQueuedVideoDeltaY) >= 0.5)) {
-      scheduleTouchpadMove(0, 0);
-    }
-  });
-}
-
-function resetTouchpadDragState(): void {
-  touchpadDragPoint = undefined;
-  touchpadDragStartPoint = undefined;
-  touchpadDragAccumulatedX = 0;
-  touchpadDragAccumulatedY = 0;
-  touchpadQueuedVideoDeltaX = 0;
-  touchpadQueuedVideoDeltaY = 0;
-  if (touchpadMoveFrame !== undefined) {
-    window.cancelAnimationFrame(touchpadMoveFrame);
-    touchpadMoveFrame = undefined;
+  if (document.activeElement !== canvas) {
+    canvas.focus({ preventScroll: true });
   }
-}
-
-function finishTouchpadDrag(): void {
-  if (touchpadDragEndTimer !== undefined) {
-    window.clearTimeout(touchpadDragEndTimer);
-    touchpadDragEndTimer = undefined;
-  }
-
-  if (!touchpadDragPoint) {
-    resetTouchpadDragState();
-    return;
-  }
-
-  const horizontalIntent = Math.abs(touchpadDragAccumulatedX) > Math.abs(touchpadDragAccumulatedY) * 1.35;
-  flushTouchpadMove();
-  sendSyntheticPointer("up", touchpadDragPoint);
-  resetTouchpadDragState();
-  touchpadLastGestureEndAt = performance.now();
-  if (horizontalIntent) {
-    touchpadMomentumSuppressUntil = performance.now() + touchpadMomentumSuppressMs;
-  }
-}
-
-function shouldIgnoreTouchpadMomentumTail(deltaX: number, deltaY: number): boolean {
-  if (touchpadDragPoint) {
-    return false;
-  }
-
   const now = performance.now();
-  if (touchpadFlingInProgress || now <= touchpadMomentumSuppressUntil) {
-    return Math.abs(deltaX) > Math.abs(deltaY) * 0.35;
+  if (now - lastWheelAt > wheelGestureGapMs) {
+    verticalWheelActive = false;
+    wheelX = wheelY = 0;
   }
+  lastWheelAt = now;
 
-  // Small horizontal deltas are leftover macOS momentum only right after a gesture
-  // ended; at any other time they are the start of a slow deliberate swipe and must
-  // be allowed to accumulate toward the horizontal fling threshold.
-  if (now - touchpadLastGestureEndAt > touchpadMomentumTailWindowMs) {
-    return false;
-  }
-
-  const mostlyHorizontal = Math.abs(deltaX) > Math.abs(deltaY) * 1.2;
-  const tailMagnitude = Math.hypot(deltaX, deltaY);
-  return mostlyHorizontal && tailMagnitude < touchpadMomentumTailThresholdPx;
-}
-
-function moveTouchpadDrag(startPoint: { x: number; y: number }, deltaX: number, deltaY: number): void {
-  const now = performance.now();
-  const rect = canvas.getBoundingClientRect();
-  if (!rect.width || !rect.height) {
+  // A trackpad gesture can carry noise on the other axis, including during momentum.
+  if (now < suppressHorizontalUntil && Math.abs(deltaX) > Math.abs(deltaY) * 0.35) {
     return;
   }
-
-  const shouldRestart = (!touchpadDragPoint && !touchpadDragStartPoint) || now - touchpadDragLastAt > touchpadDragRestartGapMs;
-  if (shouldRestart) {
-    finishTouchpadDrag();
-    touchpadDragStartPoint = clampCanvasPoint(startPoint);
-    touchpadDragAccumulatedX = 0;
-    touchpadDragAccumulatedY = 0;
-  }
-
-  touchpadDragLastAt = now;
-  touchpadDragAccumulatedX += deltaX;
-  touchpadDragAccumulatedY += deltaY;
-
-  const accumulatedAbsX = Math.abs(touchpadDragAccumulatedX);
-  const accumulatedAbsY = Math.abs(touchpadDragAccumulatedY);
-  const horizontalIntent = accumulatedAbsX > accumulatedAbsY * touchpadHorizontalIntentRatio;
-  const verticalIntent = accumulatedAbsY > accumulatedAbsX * touchpadVerticalIntentRatio;
-  if (!touchpadDragPoint && horizontalIntent) {
-    if (touchpadDragEndTimer !== undefined) {
-      window.clearTimeout(touchpadDragEndTimer);
-    }
-    // Accumulating toward the fling threshold without dragging: keep the accumulator
-    // alive across normal wheel-event gaps, otherwise medium-speed swipes never reach it.
-    touchpadDragEndTimer = window.setTimeout(finishTouchpadDrag, touchpadHorizontalAccumulateGapMs);
-    return;
-  }
-
-  let moveDeltaX = deltaX;
-  let moveDeltaY = deltaY;
-  if (!touchpadDragPoint) {
-    if (Math.hypot(touchpadDragAccumulatedX, touchpadDragAccumulatedY) < touchpadDragStartThresholdPx) {
-      if (touchpadDragEndTimer !== undefined) {
-        window.clearTimeout(touchpadDragEndTimer);
+  const scale = deltaMode === WheelEvent.DOM_DELTA_LINE ? wheelPixelsPerStep / 3 :
+    deltaMode === WheelEvent.DOM_DELTA_PAGE ? wheelPixelsPerStep * maxWheelStepsPerFrame :
+    deltaX === 0 && deltaY % 120 === 0 ? wheelPixelsPerStep / 120 : 1;
+  wheelY += deltaY * scale;
+  if (!verticalWheelActive) {
+    wheelX += deltaX * scale;
+    const absX = Math.abs(wheelX);
+    const absY = Math.abs(wheelY);
+    if (absX > absY * 1.25) {
+      if (absX >= 48 && absY <= absX * 0.35) {
+        swipeHorizontally(point, Math.sign(wheelX));
+        wheelX = wheelY = 0;
       }
-      touchpadDragEndTimer = window.setTimeout(finishTouchpadDrag, touchpadDragEndDelayMs);
       return;
     }
-
-    touchpadDragPoint = touchpadDragStartPoint ?? clampCanvasPoint(startPoint);
-    sendSyntheticPointer("down", touchpadDragPoint);
-    moveDeltaX = touchpadDragAccumulatedX;
-    moveDeltaY = touchpadDragAccumulatedY;
   }
 
-  const videoDeltaX = moveDeltaX * (canvas.width / rect.width);
-  const videoDeltaY = moveDeltaY * (canvas.height / rect.height);
-  scheduleTouchpadMove(
-    verticalIntent ? 0 : videoDeltaX,
-    videoDeltaY * (verticalIntent ? touchpadVerticalDamping : 1),
-  );
-
-  if (touchpadDragEndTimer !== undefined) {
-    window.clearTimeout(touchpadDragEndTimer);
-  }
-
-  const isMomentumTail = Math.hypot(deltaX, deltaY) < touchpadMomentumTailThresholdPx;
-  if (isMomentumTail && horizontalIntent) {
-    touchpadDragEndTimer = window.setTimeout(finishTouchpadDrag, 0);
+  if (wheelFrame !== undefined || Math.abs(wheelY) < wheelThresholdPx) {
     return;
   }
-
-  touchpadDragEndTimer = window.setTimeout(
-    finishTouchpadDrag,
-    horizontalIntent ? touchpadHorizontalEndDelayMs : touchpadDragEndDelayMs,
-  );
+  verticalWheelActive = true;
+  wheelFrame = window.requestAnimationFrame(() => {
+    wheelFrame = undefined;
+    const delta = wheelY;
+    wheelY = 0;
+    if (Math.abs(delta) < wheelThresholdPx || document.activeElement !== canvas) {
+      return;
+    }
+    // Native scroll units are independent of the sidebar and video resolutions.
+    const steps = -delta / wheelPixelsPerStep;
+    post({
+      type: "scroll",
+      x: point.x,
+      y: point.y,
+      width: canvas.width,
+      height: canvas.height,
+      scrollX: 0,
+      scrollY: Math.max(-maxWheelStepsPerFrame, Math.min(maxWheelStepsPerFrame, steps)),
+    });
+  });
 }
 
 canvas.addEventListener("pointerdown", (event) => {
+  resetWheel();
   if (event.button === 2) {
     event.preventDefault();
     post({ type: "key", key: "back" });
@@ -797,30 +645,8 @@ canvas.addEventListener("contextmenu", (event) => {
   event.preventDefault();
 });
 
-canvas.addEventListener("wheel", (event) => {
-  const point = mapClientPoint(event.clientX, event.clientY);
-  if (!point) {
-    return;
-  }
-
-  const { deltaX, deltaY } = normalizeWheelDelta(event);
-  if (Math.abs(deltaX) < 0.001 && Math.abs(deltaY) < 0.001) {
-    return;
-  }
-
-  event.preventDefault();
-  canvas.focus();
-  if (shouldIgnoreTouchpadMomentumTail(deltaX, deltaY)) {
-    return;
-  }
-
-  if (shouldTriggerTouchpadHorizontalFling(deltaX, deltaY)) {
-    runTouchpadHorizontalFling(point, touchpadDragAccumulatedX + deltaX);
-    return;
-  }
-
-  moveTouchpadDrag(point, deltaX, deltaY);
-}, { passive: false });
+canvas.addEventListener("wheel", handleWheel, { passive: false });
+window.addEventListener("blur", resetWheel);
 
 function handleKeyboardEvent(event: KeyboardEvent, action: "down" | "up"): void {
   if (!currentStream || !playerPage.classList.contains("active") || document.activeElement !== canvas) {
@@ -891,6 +717,7 @@ canvas.addEventListener("keyup", (event) => {
 
 // Release all UHID keys when focus leaves the canvas so nothing stays "held".
 canvas.addEventListener("blur", () => {
+  resetWheel();
   if (currentStream) {
     post({ type: "keyboard-reset" });
   }

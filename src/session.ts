@@ -792,6 +792,7 @@ export class ScrcpySidebarSession implements vscode.Disposable {
 
   private async stop(detail?: string): Promise<void> {
     this.scrcpyAbort.abort();
+    this.isPointerDown = false;
     this.webviewMessageQueue = this.webviewMessageQueue.filter((message) => message.type !== "video");
     this.queuedVideoMessages = 0;
     const client = this.scrcpyClient;
@@ -904,6 +905,7 @@ export class ScrcpySidebarSession implements vscode.Disposable {
     const pointerY = Math.max(0, Math.min(this.streamSize.height, Math.round(message.y)));
     const pressure = message.phase === "up" ? 0 : Math.max(0.1, Math.min(1, message.pressure || 1));
 
+    this.isPointerDown = message.phase !== "up";
     try {
       await controller.injectTouch({
         action,
@@ -916,8 +918,6 @@ export class ScrcpySidebarSession implements vscode.Disposable {
         actionButton: AndroidMotionEventButton.None,
         buttons: AndroidMotionEventButton.None,
       });
-
-      this.isPointerDown = message.phase !== "up";
     } catch (error) {
       this.output.appendLine(`injectTouch failed: ${String(error)}`);
     }
@@ -925,16 +925,15 @@ export class ScrcpySidebarSession implements vscode.Disposable {
 
   private async injectScroll(message: Extract<WebviewToExtensionMessage, { type: "scroll" }>): Promise<void> {
     const controller = this.scrcpyClient?.controller;
-    if (!controller) {
+    const { width, height } = this.streamSize;
+    if (!controller || !width || !height || this.isPointerDown ||
+        message.width !== width || message.height !== height ||
+        ![message.x, message.y, message.scrollX, message.scrollY].every(Number.isFinite)) {
       return;
     }
 
-    if (!this.streamSize.width || !this.streamSize.height) {
-      return;
-    }
-
-    const pointerX = Math.max(0, Math.min(this.streamSize.width, Math.round(message.x)));
-    const pointerY = Math.max(0, Math.min(this.streamSize.height, Math.round(message.y)));
+    const pointerX = Math.max(0, Math.min(width - 1, Math.round(message.x)));
+    const pointerY = Math.max(0, Math.min(height - 1, Math.round(message.y)));
     const scrollX = Math.max(-16, Math.min(16, message.scrollX));
     const scrollY = Math.max(-16, Math.min(16, message.scrollY));
     if (Math.abs(scrollX) < 0.001 && Math.abs(scrollY) < 0.001) {
@@ -945,8 +944,8 @@ export class ScrcpySidebarSession implements vscode.Disposable {
       await controller.injectScroll({
         pointerX,
         pointerY,
-        videoWidth: this.streamSize.width,
-        videoHeight: this.streamSize.height,
+        videoWidth: width,
+        videoHeight: height,
         scrollX,
         scrollY,
         buttons: AndroidMotionEventButton.None,
