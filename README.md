@@ -6,16 +6,15 @@
 ## 特性
 
 - 侧边栏内实时显示 Android 设备画面
-- 打开设备选择器时自动读取 `adb devices`
+- 首页自动列出 ADB 设备，支持手动刷新和调试授权提示
 - 支持多设备筛选，也支持直接输入 `IP` / `IP:PORT` 进行 `adb connect`
 - 支持点击、拖拽、长按、滑动等基础触控
-- 顶栏一键连接 / 断开
+- 选择设备后点击「开始投屏」，顶栏可断开连接
 - 自动重连
 - 支持 `su` / root 控制模式
-- 支持连接期间保持常亮，并在断开后恢复锁屏超时
 - 支持 scrcpy 4.0 Keep active，并保留 Flex display 手动开关
 - 支持右键映射为返回键
-- 侧边栏只保留 6 个高频开关，其余高级参数走 VS Code 原生设置
+- 侧边栏可选择画质预设、调整高级参数和设备行为
 
 ## 适用场景
 
@@ -77,7 +76,7 @@ npx @vscode/vsce package
 
 扩展包仅包含运行所需文件：
 
-- `dist/**`
+- `dist/*.js`
 - `media/**`
 - `package.json`
 - `README.md`
@@ -85,45 +84,15 @@ npx @vscode/vsce package
 
 ## 设置项
 
-主要设置项包括：
+侧边栏的「投屏设置」提供省流、均衡、高清三种预设。「高级参数」可调整帧率、最长边、码率、缓冲、编码和控制权限。点击「应用设置」保存到用户设置。单独调整缓冲或自动降画质开关时无需重连。
 
-- `scrcpySidebar.maxFps`
-- `scrcpySidebar.maxSize`
-- `scrcpySidebar.videoBitRate`
-- `scrcpySidebar.videoCodec`
-- `scrcpySidebar.videoBufferMs`
-- `scrcpySidebar.rootMode`
-- `scrcpySidebar.screenOffOnStart`
-- `scrcpySidebar.keepActive`
-- `scrcpySidebar.flexDisplay`
-- `scrcpySidebar.powerOnOnStart`
-- `scrcpySidebar.powerOffOnClose`
-- `scrcpySidebar.audioEnabled`
-- `scrcpySidebar.audioCodec`
+- 默认使用 H.264，帧率上限为 30 FPS，最长边为 1280 px，码率为 4 Mbps，客户端缓冲为 20 ms。
+- 默认启用自动降画质，持续拥塞时降低画质并重连。
+- 默认先使用标准控制，仅在输入注入被拒时尝试切换到 `su`。
+- 默认启用保持唤醒。真机熄屏时会短暂唤醒设备以启动采集，收到首个视频数据包后请求关闭真机屏幕，断开后熄屏。
+- 虚拟显示默认关闭。开启后，选择设备时会提示选择应用，虚拟显示尺寸跟随侧边栏变化。
 
-当前默认策略：
-
-- 默认使用 `H.264`
-- 默认使用更偏性能的投屏参数：`15 FPS`、`960` 最大尺寸、`2 Mbps` 码率
-- 默认先使用标准 scrcpy 控制，仅在标准输入注入被拒时自动切换 `su`
-- 默认客户端视频缓冲为 `50ms`
-- 不修改真机的 `stay_on_while_plugged_in` / `screen_off_timeout`，连接期间靠 `keep_active` 保活
-- 默认开启 scrcpy 4.0 `keep_active=true`
-- 默认关闭 Flex display；该模式会创建新的虚拟显示，更适合配合指定 App 使用
-- 手动开启 Flex display 后，选择设备时会先列出该设备可启动 App，并在连接后把选中的 App 启动到虚拟显示
-- 默认请求视频稳定后熄灭真机屏幕
-- 默认启动时不主动点亮屏幕，断开后主动熄屏
-- 运行时修改播放参数会同步到侧边栏；修改 ADB Host、ADB Port 或 scrcpy-server 版本会重建会话
-
-侧边栏设置页当前只暴露 5 个常用开关：
-
-- `连接后真机黑屏`
-- `Keep active`
-- `Flex display`
-- `断开后真机熄屏`
-- `启用真机音频`
-
-其余性能、编码和 root 策略参数继续保留在 VS Code / code-server 原生设置里，搜索 `scrcpySidebar` 即可。
+在 VS Code 设置中搜索 `scrcpySidebar` 可查看完整设置。更改 ADB 地址、端口或 scrcpy-server 版本会重建会话。
 
 ## GitHub Actions
 
@@ -140,7 +109,7 @@ npx @vscode/vsce package
 ## 已知说明
 
 - `H.265` / `AV1` 在部分浏览器 webview 中可能无法稳定解码，因此默认仍为 `H.264`
-- 音频能力目前仍属于实验性功能
+- 实验性音频功能仅采集设备音频，暂不支持在浏览器中播放
 - `scrcpySidebar.scrcpyServerVersion` 应与打包进 `media/scrcpy-server.bin` 的版本保持一致；默认安装脚本会下载 `4.0`
 - 多个 `code-server` 标签页可能各自启动独立 extension host，因此仍可能出现多会话并行
 

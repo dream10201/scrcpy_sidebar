@@ -5,6 +5,7 @@ import {
 } from "@yume-chan/scrcpy-decoder-webcodecs";
 import type { ScrcpyMediaStreamPacket, ScrcpyVideoCodecId } from "@yume-chan/scrcpy";
 import type {
+  DeviceSummary,
   ExtensionToWebviewMessage,
   StreamStartPayload,
   VideoPacketPayload,
@@ -19,18 +20,26 @@ const vscode = acquireVsCodeApi();
 
 const deviceLabel = document.querySelector<HTMLSpanElement>("#deviceLabel")!;
 const deviceSub = document.querySelector<HTMLSpanElement>("#deviceSub")!;
-const statusText = document.querySelector<HTMLDivElement>("#statusText")!;
 const overlay = document.querySelector<HTMLDivElement>("#overlay")!;
-const overlayIcon = document.querySelector<HTMLSpanElement>("#overlayIcon")!;
+const controls = document.querySelector<HTMLElement>("#controls")!;
+const connectForm = document.querySelector<HTMLFormElement>("#connectForm")!;
+const deviceSelect = document.querySelector<HTMLSelectElement>("#deviceSelect")!;
+const deviceRow = document.querySelector<HTMLDivElement>("#deviceRow")!;
+const address = document.querySelector<HTMLInputElement>("#address")!;
+const devicesTab = document.querySelector<HTMLButtonElement>("#devicesTab")!;
+const wirelessTab = document.querySelector<HTMLButtonElement>("#wirelessTab")!;
+const refreshBtn = document.querySelector<HTMLButtonElement>("#refreshBtn")!;
+const cancelBtn = document.querySelector<HTMLButtonElement>("#cancelBtn")!;
+const connectHint = document.querySelector<HTMLDivElement>("#connectHint")!;
+const saveStatus = document.querySelector<HTMLDivElement>("#saveStatus")!;
+const applyBtn = document.querySelector<HTMLButtonElement>("#applyBtn")!;
+const reconnectBtn = document.querySelector<HTMLButtonElement>("#reconnectBtn")!;
 const overlayTitle = document.querySelector<HTMLElement>("#overlayTitle")!;
-const overlayDetail = document.querySelector<HTMLSpanElement>("#overlayDetail")!;
+const overlayDetail = document.querySelector<HTMLDivElement>("#overlayDetail")!;
 const overlayActionBtn = document.querySelector<HTMLButtonElement>("#overlayActionBtn")!;
 const metrics = document.querySelector<HTMLSpanElement>("#metrics")!;
-const detail = document.querySelector<HTMLSpanElement>("#detail")!;
 const statusChip = document.querySelector<HTMLSpanElement>("#statusChip")!;
-const statusChipText = document.querySelector<HTMLSpanElement>("#statusChipText")!;
 const screenChip = document.querySelector<HTMLSpanElement>("#screenChip")!;
-const screenChipText = document.querySelector<HTMLSpanElement>("#screenChipText")!;
 const connectBtn = document.querySelector<HTMLButtonElement>("#connectBtn")!;
 const canvas = document.querySelector<HTMLCanvasElement>("#screen")!;
 const screenStage = document.querySelector<HTMLDivElement>(".screen-stage")!;
@@ -59,7 +68,7 @@ const qualityPresets: Record<string, { maxFps: number; maxSize: number; videoBit
 
 let decoder: WebCodecsVideoDecoder | undefined;
 let currentStream: StreamStartPayload | undefined;
-let frameCounter = 0;
+let lastRendered = 0;
 let lastFpsTick = performance.now();
 let activePointerId: number | undefined;
 let decoderWriter: WritableStreamDefaultWriter<ScrcpyMediaStreamPacket> | undefined;
@@ -67,17 +76,16 @@ let decodeLoopRunning = false;
 let droppedPackets = 0;
 const packetQueue: VideoPacketPayload[] = [];
 const maxQueuedPackets = 12;
-let videoAspectRatio = 9 / 16;
+let videoWidth = 0;
+let videoHeight = 0;
 let firstFrameNotified = false;
-let decodedPacketCount = 0;
-let videoBufferMs = 50;
+let videoBufferMs = 20;
 let lastFlexResize = { width: 0, height: 0 };
 let flexResizeTimer: number | undefined;
 let firstQueuedPacketAt = 0;
 let bufferTimer: number | undefined;
 let touchpadDragPoint: { x: number; y: number } | undefined;
 let touchpadDragStartPoint: { x: number; y: number } | undefined;
-let touchpadPendingMovePoint: { x: number; y: number } | undefined;
 let touchpadMoveFrame: number | undefined;
 let touchpadQueuedVideoDeltaX = 0;
 let touchpadQueuedVideoDeltaY = 0;
@@ -100,7 +108,6 @@ const touchpadHorizontalAccumulateGapMs = 140;
 const touchpadMomentumSuppressMs = 220;
 const touchpadFlingThresholdPx = 48;
 const touchpadFlingVerticalRatio = 0.35;
-const touchpadFlingDistanceRatio = 0.78;
 const touchpadFlingSuppressMs = 850;
 const touchpadHorizontalIntentRatio = 1.25;
 const touchpadVerticalIntentRatio = 1.15;
@@ -136,70 +143,71 @@ type UiStatus =
   | "streaming"
   | "disconnected"
   | "error"
-  | "decode-error"
-  | "invalid-input";
+  | "decode-error";
 
-const statusMeta: Record<UiStatus, { icon: string; label: string; state: "idle" | "active" | "streaming" | "error" }> = {
-  idle: { icon: "○", label: "未连接", state: "idle" },
-  connecting: { icon: "↻", label: "连接中", state: "active" },
-  reconnecting: { icon: "↻", label: "重连中", state: "active" },
-  elevating: { icon: "↻", label: "切换 Root", state: "active" },
-  streaming: { icon: "●", label: "投屏中", state: "streaming" },
-  disconnected: { icon: "○", label: "已断开", state: "idle" },
-  error: { icon: "!", label: "错误", state: "error" },
-  "decode-error": { icon: "!", label: "解码失败", state: "error" },
-  "invalid-input": { icon: "!", label: "参数无效", state: "error" },
+const statusLabels: Record<UiStatus, string> = {
+  idle: "未连接",
+  connecting: "连接中",
+  reconnecting: "重连中",
+  elevating: "切换 Root",
+  streaming: "投屏中",
+  disconnected: "已断开",
+  error: "连接失败",
+  "decode-error": "解码失败",
 };
 
-const modeLabels: Record<"standard" | "root" | "pending" | "view-only", string> = {
-  standard: "标准",
-  root: "Root",
-  "view-only": "仅观看",
-  pending: "",
-};
+let devices: DeviceSummary[] = [];
 
-let currentStatus: UiStatus = "idle";
-let currentDetail = "";
-let currentMode: "standard" | "root" | "pending" | "view-only" = "pending";
-
-function normalizeStatus(status: string): UiStatus {
-  return (status in statusMeta ? status : "idle") as UiStatus;
+function updateConnectionForm(): void {
+  const wireless = !address.hidden;
+  const selected = devices.find((device) => device.serial === deviceSelect.value);
+  deviceRow.hidden = wireless;
+  address.disabled = !wireless;
+  devicesTab.setAttribute("aria-pressed", String(!wireless));
+  wirelessTab.setAttribute("aria-pressed", String(wireless));
+  overlayActionBtn.disabled = !wireless && selected?.state !== "device";
+  connectHint.textContent = wireless ? "输入已配对设备的调试地址，默认端口 5555" :
+    selected?.state === "device" ? selected.serial :
+    selected?.state === "unauthorized" ? "请在手机上允许 USB 调试，然后刷新列表" :
+    "用 USB 连接设备，开启 USB 调试后刷新列表";
 }
 
-function isBusyStatus(status: UiStatus): boolean {
-  return status === "streaming" || status === "connecting" || status === "reconnecting" || status === "elevating";
+function setDevices(list: DeviceSummary[], currentSerial?: string): void {
+  devices = list;
+  const previous = deviceSelect.value;
+  const options = devices.map(({ name, serial, state }) =>
+    new Option(state === "unauthorized" ? `${name}（待授权）` : name, serial)
+  );
+  deviceSelect.replaceChildren(...(options.length ? options : [new Option("未发现设备", "")]));
+  deviceSelect.value = devices.find((device) => device.serial === previous)?.serial ??
+    devices.find((device) => device.serial === currentSerial)?.serial ??
+    devices.find((device) => device.state === "device")?.serial ?? devices[0]?.serial ?? "";
+  deviceSelect.disabled = !devices.length;
+  refreshBtn.disabled = false;
+  updateConnectionForm();
 }
 
-function updateOverlayCard(): void {
-  const meta = statusMeta[currentStatus];
-  overlayIcon.textContent = meta.icon;
-  overlayTitle.textContent = currentStatus === "idle" && !currentStream ? "未连接设备" : meta.label;
-  overlayDetail.textContent = currentDetail;
-  overlayDetail.hidden = !currentDetail;
-  overlayActionBtn.hidden = isBusyStatus(currentStatus);
-  overlayActionBtn.textContent = currentStatus === "idle" ? "选择设备" : "重新连接";
-  overlay.classList.toggle("busy", currentStatus !== "streaming" && isBusyStatus(currentStatus));
-}
-
-function renderStatusChip(): void {
-  const meta = statusMeta[currentStatus];
-  const modeSuffix = currentStatus === "streaming" && modeLabels[currentMode] ? ` · ${modeLabels[currentMode]}` : "";
-  const text = `${meta.label}${modeSuffix}`;
-  statusChipText.textContent = text;
-  statusChip.dataset.state = meta.state;
-  statusChip.title = currentDetail ? `${text} — ${currentDetail}` : text;
-  statusChip.setAttribute("aria-label", statusChip.title);
-}
-
-function setStatus(status: UiStatus, extra?: string): void {
-  currentStatus = status;
-  currentDetail = extra ?? "";
-  const meta = statusMeta[status];
-  statusText.textContent = meta.label;
-  detail.textContent = currentDetail;
-  renderStatusChip();
-  updateOverlayCard();
-  updateConnectButton();
+function setStatus(status: UiStatus, extra?: string, mode?: string): void {
+  const streaming = status === "streaming" && !!currentStream;
+  const busy = status === "connecting" || status === "reconnecting" || status === "elevating";
+  const label = statusLabels[status];
+  statusChip.textContent = streaming && mode === "root" ? "投屏中 · Root" : label;
+  statusChip.dataset.state = streaming ? "streaming" : busy ? "busy" :
+    status === "error" || status === "decode-error" ? "error" : "idle";
+  statusChip.title = extra || label;
+  deviceLabel.textContent = streaming ? currentStream!.deviceName : "Scrcpy";
+  deviceLabel.title = streaming ? `${currentStream!.deviceName} · ${currentStream!.serial}` : "";
+  overlay.hidden = streaming;
+  canvas.hidden = !streaming;
+  controls.hidden = !streaming;
+  connectBtn.hidden = !streaming;
+  reconnectBtn.hidden = !currentStream;
+  connectForm.hidden = busy;
+  cancelBtn.hidden = !busy;
+  overlayTitle.textContent = status === "idle" ? "连接 Android 设备" : label;
+  overlayDetail.textContent = status === "idle" ? "" : extra ?? "";
+  overlay.classList.toggle("busy", busy);
+  updateConnectionForm();
 }
 
 function setConfigInputs(config: StreamStartPayload["config"]): void {
@@ -220,6 +228,7 @@ function setConfigInputs(config: StreamStartPayload["config"]): void {
 }
 
 function updatePresetHighlight(): void {
+  let matched = false;
   for (const button of presetButtons) {
     const preset = qualityPresets[button.dataset.preset ?? ""];
     const active =
@@ -228,65 +237,44 @@ function updatePresetHighlight(): void {
       Number(sizeInput.value) === preset.maxSize &&
       Number(bitrateInput.value) === preset.videoBitRate &&
       Number(videoBufferInput.value) === preset.videoBufferMs;
-    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", String(active));
+    matched ||= active;
   }
-}
-
-function readNumberInput(input: HTMLInputElement, min: number): number | undefined {
-  const value = Number(input.value);
-  if (!Number.isFinite(value) || value < min) {
-    input.setCustomValidity(`请输入不小于 ${min} 的数字`);
-    input.reportValidity();
-    return undefined;
-  }
-  input.setCustomValidity("");
-  return Math.floor(value);
-}
-
-function setMode(mode?: "standard" | "root" | "pending" | "view-only"): void {
-  currentMode = mode ?? "pending";
-  renderStatusChip();
+  document.querySelector<HTMLElement>("#customQuality")!.hidden = matched;
 }
 
 function setDeviceScreenState(state: "on" | "off" | "unknown"): void {
-  const meta =
-    state === "on" ? { label: "亮屏", title: "真机屏幕已点亮" } :
-    state === "off" ? { label: "已熄屏", title: "真机屏幕已熄灭(操作照常生效)" } :
-    { label: "", title: "" };
   screenChip.hidden = state === "unknown";
-  screenChip.dataset.state = state;
-  screenChipText.textContent = meta.label;
-  screenChip.title = meta.title;
-  screenChip.setAttribute("aria-label", meta.title);
-}
-
-function setOverlayVisible(visible: boolean): void {
-  overlay.classList.toggle("hidden", !visible);
+  screenChip.textContent = state === "on" ? "真机亮屏" : "真机熄屏";
 }
 
 function setPage(page: "player" | "settings"): void {
   playerPage.classList.toggle("active", page === "player");
   settingsPage.classList.toggle("active", page === "settings");
-  requestAnimationFrame(updateCanvasLayout);
-}
-
-function updateConnectButton(): void {
-  const active = isBusyStatus(currentStatus);
-  connectBtn.dataset.state = active ? "connected" : "disconnected";
-  connectBtn.setAttribute("aria-label", active ? "断开设备" : "连接设备");
-  connectBtn.title = active ? "断开设备" : "连接设备";
+  if (page === "settings") {
+    saveStatus.textContent = currentStream ? "修改画质或设备行为将自动重连" : "";
+    document.querySelector<HTMLButtonElement>("#backToPlayerBtn")!.focus();
+  } else {
+    (canvas.hidden ? document.querySelector<HTMLButtonElement>("#settingsBtn")! : canvas).focus();
+  }
 }
 
 function disposeDecoder(): void {
   decoderWriter?.releaseLock();
   decoderWriter = undefined;
-  decoder?.dispose();
+  if (decoder) {
+    decoder.dispose();
+    canvas.width = canvas.height = 0;
+  }
   decoder = undefined;
-  canvas.width = 0;
-  canvas.height = 0;
-  canvas.style.aspectRatio = "";
-  canvas.style.width = "0px";
-  canvas.style.height = "0px";
+  currentStream = undefined;
+  videoWidth = videoHeight = 0;
+  lastRendered = 0;
+  lastFpsTick = performance.now();
+  metrics.textContent = "— FPS";
+  deviceSub.textContent = "";
+  activePointerId = undefined;
+  resetTouchpadDragState();
   packetQueue.length = 0;
   decodeLoopRunning = false;
   droppedPackets = 0;
@@ -300,58 +288,29 @@ function disposeDecoder(): void {
     flexResizeTimer = undefined;
   }
   firstFrameNotified = false;
-  decodedPacketCount = 0;
+  congestionTicks = 0;
   lastFlexResize = { width: 0, height: 0 };
 }
 
 function updateCanvasLayout(): void {
-  const bounds = screenStage.getBoundingClientRect();
-  if (!bounds.width || !bounds.height) {
+  if (!currentStream) {
+    return;
+  }
+  const { width, height } = screenStage.getBoundingClientRect();
+  if (!width || !height) {
+    return;
+  }
+  if (!currentStream.config.flexDisplay) {
+    const ratio = videoWidth && videoHeight ? videoWidth / videoHeight : 9 / 16;
+    canvas.style.width = `${Math.floor(Math.min(width, height * ratio))}px`;
+    canvas.style.height = `${Math.floor(Math.min(height, width / ratio))}px`;
     return;
   }
 
-  if (currentStream?.config.flexDisplay) {
-    const width = Math.max(1, Math.floor(bounds.width));
-    const height = Math.max(1, Math.floor(bounds.height));
-    canvas.style.width = `${width}px`;
-    canvas.style.height = `${height}px`;
-    scheduleFlexDisplayResizeFromCanvas();
-    return;
-  }
-
-  const ratio = videoAspectRatio || (9 / 16);
-
-  let width = bounds.width;
-  let height = width / ratio;
-
-  if (height > bounds.height) {
-    height = bounds.height;
-    width = height * ratio;
-  }
-
-  canvas.style.width = `${Math.max(1, Math.floor(width))}px`;
-  canvas.style.height = `${Math.max(1, Math.floor(height))}px`;
-}
-
-const resizeObserver = new ResizeObserver(() => {
-  updateCanvasLayout();
-});
-
-resizeObserver.observe(screenStage);
-resizeObserver.observe(canvas);
-
-function scheduleFlexDisplayResizeFromCanvas(): void {
-  if (!currentStream?.config.flexDisplay) {
-    return;
-  }
-
-  const rect = canvas.getBoundingClientRect();
-  if (!rect.width || !rect.height) {
-    return;
-  }
-
-  const nextWidth = Math.max(1, Math.min(65535, Math.floor(rect.width)));
-  const nextHeight = Math.max(1, Math.min(65535, Math.floor(rect.height)));
+  canvas.style.width = "100%";
+  canvas.style.height = "100%";
+  const nextWidth = Math.min(65535, Math.floor(width));
+  const nextHeight = Math.min(65535, Math.floor(height));
   if (lastFlexResize.width === nextWidth && lastFlexResize.height === nextHeight) {
     return;
   }
@@ -365,6 +324,8 @@ function scheduleFlexDisplayResizeFromCanvas(): void {
     post({ type: "resize-display", width: nextWidth, height: nextHeight });
   }, 80);
 }
+
+new ResizeObserver(updateCanvasLayout).observe(screenStage);
 
 function packetToMediaPacket(packet: VideoPacketPayload): ScrcpyMediaStreamPacket {
   const binary = new Uint8Array(packet.data);
@@ -383,14 +344,10 @@ function packetToMediaPacket(packet: VideoPacketPayload): ScrcpyMediaStreamPacke
   };
 }
 
-async function startStream(payload: StreamStartPayload): Promise<void> {
+function startStream(payload: StreamStartPayload): void {
   disposeDecoder();
   currentStream = payload;
-  deviceLabel.textContent = payload.deviceName;
-  deviceLabel.title = `${payload.deviceName} · ${payload.serial}`;
-  deviceSub.textContent =
-    payload.width > 0 ? `${payload.serial} · ${payload.width}×${payload.height}` : payload.serial;
-  setConfigInputs(payload.config);
+  videoBufferMs = payload.config.videoBufferMs;
 
   try {
     const renderer = WebGLVideoFrameRenderer.isSupported
@@ -403,66 +360,46 @@ async function startStream(payload: StreamStartPayload): Promise<void> {
     decoderWriter = decoder.writable.getWriter();
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    setOverlayVisible(true);
+    disposeDecoder();
     setStatus("decode-error", detail);
     post({ type: "decoder-error", detail });
     return;
   }
 
-  decoder.sizeChanged(({ width, height }) => {
-    canvas.width = width;
-    canvas.height = height;
-    videoAspectRatio = width / height;
-    canvas.style.aspectRatio = `${width} / ${height}`;
-    deviceSub.textContent = `${payload.serial} · ${width}×${height}`;
+  const resize = ({ width, height }: { width: number; height: number }) => {
+    if (currentStream !== payload || (width === videoWidth && height === videoHeight)) {
+      return;
+    }
+    videoWidth = width;
+    videoHeight = height;
+    deviceSub.textContent = `${width} × ${height}`;
     updateCanvasLayout();
-  });
-  if (payload.width && payload.height) {
-    videoAspectRatio = payload.width / payload.height;
-    canvas.style.aspectRatio = `${payload.width} / ${payload.height}`;
-  }
-  updateCanvasLayout();
-  setOverlayVisible(false);
-  setStatus("streaming", `${payload.serial} · ${payload.width}x${payload.height}`);
-  setMode(payload.controlMode);
+  };
+  decoder.sizeChanged(resize);
+  setStatus("streaming", payload.serial, payload.controlMode);
+  resize(payload);
 }
 
 async function pumpDecoder(): Promise<void> {
-  if (decodeLoopRunning || !decoderWriter || !decoder) {
+  const writer = decoderWriter;
+  if (decodeLoopRunning || !writer || !decoder) {
     return;
   }
   decodeLoopRunning = true;
   try {
-    while (packetQueue.length && decoderWriter && decoder) {
-      const packet = packetQueue.shift()!;
-      try {
-        await decoderWriter.write(packetToMediaPacket(packet));
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        setOverlayVisible(true);
-        setStatus("decode-error", detail);
-        post({ type: "decoder-error", detail });
-        disposeDecoder();
-        return;
-      }
-      frameCounter += 1;
-      decodedPacketCount += 1;
-      if (!firstFrameNotified && (decoder.framesRendered > 0 || decodedPacketCount >= 3)) {
-        firstFrameNotified = true;
-        post({ type: "video-ready" });
-      }
-      const now = performance.now();
-      const elapsed = now - lastFpsTick;
-      if (elapsed >= 1000) {
-        metrics.textContent = `FPS: ${Math.round((frameCounter * 1000) / elapsed)} · Rendered: ${decoder.framesRendered} · Skipped: ${decoder.framesSkipped} · Dropped: ${droppedPackets}`;
-        lastFpsTick = now;
-        frameCounter = 0;
-      }
+    while (packetQueue.length && writer === decoderWriter) {
+      await writer.write(packetToMediaPacket(packetQueue.shift()!));
+    }
+  } catch (error) {
+    if (writer === decoderWriter) {
+      const detail = error instanceof Error ? error.message : String(error);
+      disposeDecoder();
+      setStatus("decode-error", detail);
+      post({ type: "decoder-error", detail });
     }
   } finally {
-    decodeLoopRunning = false;
-    if (packetQueue.length && decoderWriter && decoder) {
-      void pumpDecoder();
+    if (writer === decoderWriter) {
+      decodeLoopRunning = false;
     }
   }
 }
@@ -650,7 +587,6 @@ function drainTouchpadMoveStep(): void {
   if (!touchpadDragPoint) {
     touchpadQueuedVideoDeltaX = 0;
     touchpadQueuedVideoDeltaY = 0;
-    touchpadPendingMovePoint = undefined;
     return;
   }
 
@@ -658,7 +594,6 @@ function drainTouchpadMoveStep(): void {
   if (magnitude < 0.5) {
     touchpadQueuedVideoDeltaX = 0;
     touchpadQueuedVideoDeltaY = 0;
-    touchpadPendingMovePoint = undefined;
     return;
   }
 
@@ -671,7 +606,6 @@ function drainTouchpadMoveStep(): void {
     x: touchpadDragPoint.x - stepX,
     y: touchpadDragPoint.y - stepY,
   });
-  touchpadPendingMovePoint = touchpadDragPoint;
   sendSyntheticPointer("move", touchpadDragPoint);
 }
 
@@ -696,7 +630,6 @@ function resetTouchpadDragState(): void {
   touchpadDragStartPoint = undefined;
   touchpadDragAccumulatedX = 0;
   touchpadDragAccumulatedY = 0;
-  touchpadPendingMovePoint = undefined;
   touchpadQueuedVideoDeltaX = 0;
   touchpadQueuedVideoDeltaY = 0;
   if (touchpadMoveFrame !== undefined) {
@@ -967,22 +900,46 @@ document.querySelector<HTMLButtonElement>("#settingsBtn")!.addEventListener("cli
   setPage("settings");
 });
 
-connectBtn.addEventListener("click", () => {
-  post({ type: isBusyStatus(currentStatus) ? "disconnect" : "select-device" });
+connectBtn.addEventListener("click", () => post({ type: "disconnect" }));
+cancelBtn.addEventListener("click", () => post({ type: "disconnect" }));
+
+devicesTab.addEventListener("click", () => {
+  address.hidden = true;
+  updateConnectionForm();
 });
 
-overlayActionBtn.addEventListener("click", () => {
-  if (isBusyStatus(currentStatus)) {
+wirelessTab.addEventListener("click", () => {
+  address.hidden = false;
+  updateConnectionForm();
+  address.focus();
+});
+
+deviceSelect.addEventListener("change", updateConnectionForm);
+refreshBtn.addEventListener("click", () => {
+  refreshBtn.disabled = true;
+  setStatus("idle");
+  post({ type: "refresh-devices" });
+});
+
+connectForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (overlayActionBtn.disabled) {
     return;
   }
-  post({ type: currentStatus === "idle" ? "select-device" : "reconnect" });
+  overlayActionBtn.disabled = true;
+  if (address.hidden) {
+    post({ type: "connect-device", serial: deviceSelect.value });
+  } else {
+    post({ type: "connect-address", address: address.value.trim() });
+  }
 });
 
 document.querySelector<HTMLButtonElement>("#backToPlayerBtn")!.addEventListener("click", () => {
   setPage("player");
 });
 
-document.querySelector<HTMLButtonElement>("#reconnectBtn")!.addEventListener("click", () => {
+reconnectBtn.addEventListener("click", () => {
+  setPage("player");
   post({ type: "reconnect" });
 });
 
@@ -1003,23 +960,22 @@ document.querySelector<HTMLButtonElement>("#powerBtn")!.addEventListener("click"
 });
 
 function applySettings(): void {
-  const maxFps = readNumberInput(fpsInput, 0);
-  const maxSize = readNumberInput(sizeInput, 0);
-  const videoBitRate = readNumberInput(bitrateInput, 1000000);
-  const nextVideoBufferMs = readNumberInput(videoBufferInput, 0);
-  if (maxFps === undefined || maxSize === undefined || videoBitRate === undefined || nextVideoBufferMs === undefined) {
-    setStatus("invalid-input", "请检查播放设置里的数字输入");
-    return;
+  for (const input of [fpsInput, sizeInput, bitrateInput, videoBufferInput]) {
+    if (!input.validity.valid) {
+      settingsPage.querySelector("details")!.open = true;
+      input.reportValidity();
+      return;
+    }
   }
-
-  updatePresetHighlight();
+  applyBtn.disabled = true;
+  saveStatus.textContent = "正在保存…";
   post({
     type: "apply-config",
     config: {
-      maxFps,
-      maxSize,
-      videoBitRate,
-      videoBufferMs: nextVideoBufferMs,
+      maxFps: fpsInput.valueAsNumber,
+      maxSize: sizeInput.valueAsNumber,
+      videoBitRate: bitrateInput.valueAsNumber,
+      videoBufferMs: videoBufferInput.valueAsNumber,
       videoCodec: codecInput.value as "h264" | "h265" | "av1",
       rootMode: rootModeInput.value as "auto" | "always" | "never",
       screenOffOnStart: screenOffInput.checked,
@@ -1032,7 +988,11 @@ function applySettings(): void {
   });
 }
 
-document.querySelector<HTMLButtonElement>("#applyBtn")!.addEventListener("click", applySettings);
+applyBtn.addEventListener("click", applySettings);
+settingsPage.addEventListener("input", () => {
+  updatePresetHighlight();
+  saveStatus.textContent = "有未应用的更改";
+});
 
 for (const button of presetButtons) {
   button.addEventListener("click", () => {
@@ -1044,7 +1004,8 @@ for (const button of presetButtons) {
     sizeInput.value = String(preset.maxSize);
     bitrateInput.value = String(preset.videoBitRate);
     videoBufferInput.value = String(preset.videoBufferMs);
-    applySettings();
+    updatePresetHighlight();
+    saveStatus.textContent = "有未应用的更改";
   });
 }
 
@@ -1052,42 +1013,40 @@ window.addEventListener("message", (event: MessageEvent<ExtensionToWebviewMessag
   const message = event.data;
   switch (message.type) {
     case "state":
-      setStatus(normalizeStatus(message.status), message.detail);
-      setOverlayVisible(message.status !== "streaming");
-      setMode(message.mode);
+      if (message.status in statusLabels && (message.status !== "streaming" || decoder)) {
+        setStatus(message.status as UiStatus, message.detail, message.mode);
+      }
+      return;
+    case "settings-saved":
+      applyBtn.disabled = false;
+      saveStatus.textContent = message.error ? `保存失败：${message.error}` : "已保存";
       return;
     case "config":
       setConfigInputs(message.config);
       return;
     case "stream-start":
-      void startStream(message.payload);
+      startStream(message.payload);
       return;
     case "stream-stop":
       disposeDecoder();
-      currentStream = undefined;
-      setOverlayVisible(true);
+      setDeviceScreenState("unknown");
       setStatus("disconnected", message.detail);
       return;
     case "video":
       enqueueVideo(message.packet);
       return;
-    case "devices":
-      if (!message.currentSerial && message.devices.length === 0) {
-        deviceLabel.textContent = "No device";
-        deviceSub.textContent = "Plug in USB or connect over ADB TCP";
-      } else if (message.currentSerial) {
-        const current = message.devices.find((item) => item.serial === message.currentSerial);
-        if (current) {
-          deviceLabel.textContent = current.name;
-          deviceSub.textContent = `${current.serial} · ${current.state}`;
-        }
+    case "video-batch":
+      for (const packet of message.packets) {
+        enqueueVideo(packet);
       }
+      return;
+    case "devices":
+      setDevices(message.devices, message.currentSerial);
       return;
     case "device-screen":
       setDeviceScreenState(message.state);
       return;
     case "error":
-      setOverlayVisible(true);
       setStatus("error", message.message);
       return;
   }
@@ -1128,6 +1087,17 @@ window.setInterval(() => {
     congestionTicks = 0;
     return;
   }
+  const rendered = decoder.framesRendered;
+  if (!firstFrameNotified && rendered > 0) {
+    firstFrameNotified = true;
+    post({ type: "video-ready" });
+  }
+  const tick = performance.now();
+  const fps = Math.round(((rendered - lastRendered) * 1000) / (tick - lastFpsTick));
+  metrics.textContent = `${fps} FPS`;
+  metrics.title = `已显示 ${rendered} 帧 · 跳过 ${decoder.framesSkipped} 帧 · 丢弃 ${droppedPackets} 包`;
+  lastFpsTick = tick;
+  lastRendered = rendered;
   congestionTicks = packetQueue.length >= 8 ? congestionTicks + 1 : 0;
   if (congestionTicks < 3) {
     return;
@@ -1147,5 +1117,5 @@ window.setInterval(() => {
 
 post({ type: "ready" });
 void probeCodecSupport();
-updateConnectButton();
+setStatus("idle");
 setDeviceScreenState("unknown");

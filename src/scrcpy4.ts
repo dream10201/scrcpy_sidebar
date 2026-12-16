@@ -12,46 +12,55 @@ export function isScrcpy4Version(version: string): boolean {
 // scrcpy 4.x sends a raw framed media stream when send_stream_meta=false:
 // 8-byte PTS+flags, 4-byte payload size, payload.
 export function createScrcpy4MediaStreamTransformer(): TransformStream<Uint8Array, ScrcpyMediaStreamPacket> {
-  let pending = new Uint8Array(0);
+  const header = new Uint8Array(12);
+  const view = new DataView(header.buffer);
+  let target: Uint8Array = header;
+  let filled = 0;
 
   return new TransformStream<Uint8Array, ScrcpyMediaStreamPacket>({
     transform(chunk, controller) {
-      if (pending.length) {
-        const merged = new Uint8Array(pending.length + chunk.length);
-        merged.set(pending, 0);
-        merged.set(chunk, pending.length);
-        pending = merged;
-      } else {
-        pending = new Uint8Array(chunk);
-      }
-
-      while (pending.length >= 12) {
-        const view = new DataView(pending.buffer, pending.byteOffset, pending.byteLength);
-        const ptsAndFlags = view.getBigUint64(0);
-        const packetSize = view.getUint32(8);
-        const frameEnd = 12 + packetSize;
-        if (pending.length < frameEnd) {
+      let offset = 0;
+      while (offset < chunk.length) {
+        const count = Math.min(target.length - filled, chunk.length - offset);
+        target.set(chunk.subarray(offset, offset + count), filled);
+        offset += count;
+        filled += count;
+        if (filled < target.length) {
           return;
         }
+        filled = 0;
+        if (target === header) {
+          const size = view.getUint32(8);
+          if (size > 64 * 1024 * 1024) {
+            throw new RangeError(`Invalid scrcpy packet size: ${size}`);
+          }
+          target = new Uint8Array(size);
+          if (size > 0) {
+            continue;
+          }
+        }
 
-        const data = pending.slice(12, frameEnd);
-        pending = pending.slice(frameEnd);
-
+        const data = target;
+        target = header;
+        const ptsAndFlags = view.getBigUint64(0);
         if (ptsAndFlags & Scrcpy4PacketFlagSession) {
           continue;
         }
-
         if (ptsAndFlags & Scrcpy4PacketFlagConfig) {
           controller.enqueue({ type: "configuration", data });
           continue;
         }
-
         controller.enqueue({
           type: "data",
           data,
           keyframe: !!(ptsAndFlags & Scrcpy4PacketFlagKeyFrame),
-          pts: ptsAndFlags & ~(Scrcpy4PacketFlagSession | Scrcpy4PacketFlagConfig | Scrcpy4PacketFlagKeyFrame),
+          pts: ptsAndFlags & (Scrcpy4PacketFlagKeyFrame - 1n),
         });
+      }
+    },
+    flush() {
+      if (target !== header || filled !== 0) {
+        throw new Error("Incomplete scrcpy packet");
       }
     },
   });

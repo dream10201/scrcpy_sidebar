@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { execFile } from "node:child_process";
 import * as path from "node:path";
+import { isIPv4 } from "node:net";
 import { Readable } from "node:stream";
 import * as vscode from "vscode";
 import {
@@ -47,7 +48,8 @@ interface DeviceAppSummary {
 }
 
 function isIpEndpoint(value: string): boolean {
-  return /^(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?$/.test(value.trim());
+  const match = /^(\d+(?:\.\d+){3})(?::(\d{1,5}))?$/.exec(value.trim());
+  return !!match && isIPv4(match[1]) && (!match[2] || (+match[2] > 0 && +match[2] <= 65535));
 }
 
 function toSummary(device: AdbServerClientType.Device): DeviceSummary {
@@ -226,13 +228,14 @@ export class ScrcpySidebarSession implements vscode.Disposable {
   }
 
   async disposeAsync(detail?: string): Promise<void> {
+    this.manuallyDisconnected = true;
+    this.pendingConnect = undefined;
     await this.stop(detail ?? "Session disposed");
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
     }
     this.scrcpyAbort.abort();
-    this.pendingConnect = undefined;
     this.webviewMessageQueue = [];
     this.queuedVideoMessages = 0;
     for (const disposable of this.disposables) {
@@ -248,7 +251,9 @@ export class ScrcpySidebarSession implements vscode.Disposable {
     const shouldReconnect =
       !requiresSessionReset &&
       this.scrcpyClient !== undefined &&
-      StreamSettingKeys.some((key) => this.config[key] !== nextConfig[key]);
+      StreamSettingKeys.some((key) =>
+        key !== "videoBufferMs" && key !== "adaptiveQuality" && this.currentStreamConfig[key] !== nextConfig[key]
+      );
 
     this.config = nextConfig;
     this.currentStreamConfig = pickStreamConfig(nextConfig);
@@ -264,9 +269,7 @@ export class ScrcpySidebarSession implements vscode.Disposable {
   async handleMessage(message: WebviewToExtensionMessage): Promise<void> {
     switch (message.type) {
       case "ready":
-        await this.syncConfigToWebview();
-        await this.syncDeviceScreenState("unknown");
-        await this.refreshDevices();
+        await this.initialize();
         return;
       case "codec-support":
         this.webviewCodecSupport = message.codecs;
@@ -277,16 +280,34 @@ export class ScrcpySidebarSession implements vscode.Disposable {
       case "congestion":
         await this.handleCongestion(message.queuedPackets, message.bufferedMs);
         return;
-      case "select-device":
-        await this.promptAndConnect();
+      case "refresh-devices":
+        await this.refreshDevices();
+        return;
+      case "connect-device": {
+        const { signal } = this.scrcpyAbort;
+        const devices = await this.refreshDevices();
+        if (signal.aborted) {
+          return;
+        }
+        const device = devices.find((item) => item.serial === message.serial);
+        if (!device) {
+          await this.post({ type: "error", message: "找不到所选设备，请检查连接。" });
+          return;
+        }
+        await this.connectDevice(device);
+        return;
+      }
+      case "connect-address":
+        await this.connectAddress(message.address);
         return;
       case "disconnect":
         this.manuallyDisconnected = true;
+        this.pendingConnect = undefined;
         if (this.reconnectTimer) {
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = undefined;
         }
-        await this.stop("Disconnected");
+        await this.stop("已断开连接");
         return;
       case "reconnect":
         this.manuallyDisconnected = false;
@@ -317,7 +338,12 @@ export class ScrcpySidebarSession implements vscode.Disposable {
         await this.pasteFromHostClipboard();
         return;
       case "apply-config":
-        await this.persistConfig(message.config);
+        try {
+          await this.persistConfig(message.config);
+          await this.post({ type: "settings-saved" });
+        } catch (error) {
+          await this.post({ type: "settings-saved", error: String(error) });
+        }
         return;
       case "pointer":
         void this.injectPointer(message);
@@ -341,21 +367,31 @@ export class ScrcpySidebarSession implements vscode.Disposable {
     }
 
     if (selected.device) {
-      const startAppPackage = await this.pickFlexDisplayApp(selected.device);
-      if (startAppPackage === false) {
-        return;
-      }
-      await this.connect(selected.device.serial, selected.device.name, undefined, startAppPackage);
+      await this.connectDevice(selected.device);
     }
   }
 
-  async refreshDevices(): Promise<void> {
+  private async connectDevice(device: DeviceSummary): Promise<void> {
+    if (device.state !== "device") {
+      await this.post({ type: "error", message: "请在手机上允许 USB 调试，然后刷新设备列表。" });
+      return;
+    }
+    const { signal } = this.scrcpyAbort;
+    const startAppPackage = await this.pickFlexDisplayApp(device);
+    if (signal.aborted) {
+      return;
+    }
+    if (startAppPackage === false) {
+      await this.post({ type: "state", status: "idle" });
+      return;
+    }
+    await this.connect(device.serial, device.name, undefined, startAppPackage);
+  }
+
+  async refreshDevices(): Promise<DeviceSummary[]> {
     const devices = await this.getDevices();
-    await this.post({
-      type: "devices",
-      devices,
-      currentSerial: this.currentSerial,
-    });
+    await this.post({ type: "devices", devices, currentSerial: this.currentSerial });
+    return devices;
   }
 
   async reconnect(): Promise<void> {
@@ -397,7 +433,7 @@ export class ScrcpySidebarSession implements vscode.Disposable {
     return await new Promise((resolve) => {
       type DevicePickItem = vscode.QuickPickItem & { device?: DeviceSummary; connectAddress?: string };
       const quickPick = vscode.window.createQuickPick<DevicePickItem>();
-      quickPick.title = "Select Android Device";
+      quickPick.title = "选择 Android 设备";
       quickPick.placeholder = "输入关键字过滤，或输入 IP / IP:PORT 进行 adb connect";
       quickPick.matchOnDescription = true;
       quickPick.matchOnDetail = true;
@@ -433,20 +469,14 @@ export class ScrcpySidebarSession implements vscode.Disposable {
       quickPick.onDidChangeValue(rebuildItems);
       quickPick.onDidAccept(() => {
         const [item] = quickPick.selectedItems;
-        quickPick.hide();
-        if (!item) {
-          resolve(undefined);
-          return;
-        }
-        if (item.connectAddress) {
+        if (item?.connectAddress) {
           resolve({ connectAddress: item.connectAddress });
-          return;
-        }
-        if (item.device) {
+        } else if (item?.device) {
           resolve({ device: item.device });
-          return;
+        } else {
+          resolve(undefined);
         }
-        resolve(undefined);
+        quickPick.hide();
       });
       quickPick.onDidHide(() => {
         resolve(undefined);
@@ -531,46 +561,36 @@ export class ScrcpySidebarSession implements vscode.Disposable {
   }
 
   private async connectAddress(address: string): Promise<void> {
-    const normalized = address.includes(":") ? address : `${address}:5555`;
-    await this.post({
-      type: "state",
-      status: "connecting",
-      detail: `Connecting ${normalized}`,
-      mode: "pending",
-    });
-
-    const result = await vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        title: `adb connect ${normalized}`,
-      },
-      async () => {
-        return await new Promise<string>((resolve) => {
-          execFile("adb", ["connect", normalized], (error, stdout, stderr) => {
-            resolve((stdout || stderr || error?.message || "").trim());
-          });
-        });
-      },
-    );
-
-    this.output.appendLine(`adb connect ${normalized}: ${result}`);
-    await this.refreshDevices();
-
-    const devices = await this.getDevices();
-    const match = devices.find((device) => device.serial === normalized || device.serial === address);
-    if (match) {
-      const startAppPackage = await this.pickFlexDisplayApp(match);
-      if (startAppPackage === false) {
-        return;
-      }
-      await this.connect(match.serial, match.name, undefined, startAppPackage);
+    if (typeof address !== "string" || !isIpEndpoint(address)) {
+      await this.post({ type: "error", message: "请输入有效的 IPv4 地址，端口范围为 1–65535。" });
       return;
     }
+    const { signal } = this.scrcpyAbort;
+    address = address.trim();
+    const normalized = address.includes(":") ? address : `${address}:5555`;
+    await this.post({ type: "state", status: "connecting", detail: normalized, mode: "pending" });
 
-    await this.post({
-      type: "error",
-      message: `连接失败: ${result || normalized}`,
-    });
+    try {
+      await this.client.wireless.connect(normalized);
+    } catch (error) {
+      if (signal.aborted) {
+        return;
+      }
+      if (!(error instanceof AdbServerClient.AlreadyConnectedError)) {
+        await this.post({ type: "error", message: `无线连接失败：${String(error)}` });
+        return;
+      }
+    }
+    const devices = await this.refreshDevices();
+    if (signal.aborted) {
+      return;
+    }
+    const match = devices.find((device) => device.serial === normalized);
+    if (!match) {
+      await this.post({ type: "error", message: `未找到设备 ${normalized}，请检查调试授权。` });
+      return;
+    }
+    await this.connectDevice(match);
   }
 
   private async connect(
@@ -599,39 +619,28 @@ export class ScrcpySidebarSession implements vscode.Disposable {
     }
 
     await this.stop();
-    await this.post({
-      type: "state",
-      status: "connecting",
-      detail: `Connecting ${serial}`,
-      mode: "pending",
-    });
-    await this.post({
-      type: "devices",
-      devices: await this.getDevices(),
-      currentSerial: serial,
-    });
-
+    const abortSignal = this.scrcpyAbort.signal;
     try {
+      if (this.manuallyDisconnected) {
+        return;
+      }
+      await this.post({ type: "state", status: "connecting", detail: serial, mode: "pending" });
       const adb = await this.client.createAdb({ serial });
+      abortSignal.throwIfAborted();
       this.warnIfBundledServerVersionMayDiffer();
       const serverPath = await this.pushServerToDevice(adb, serial);
-      const rootAvailable = await this.checkRoot(adb);
+      abortSignal.throwIfAborted();
       await this.restoreLeftoverPowerSettings(adb);
+      abortSignal.throwIfAborted();
       await this.prepareDevicePowerForStreaming(adb);
-      const preferredMode =
-        forcedMode
-          ? forcedMode
-          : this.currentRootMode === "always"
-          ? "root"
-          : this.currentRootMode === "never"
-            ? "standard"
-            : "standard";
-      const fallbackMode =
-        !forcedMode && this.currentRootMode === "auto" && rootAvailable
-          ? "root"
-          : undefined;
-
+      abortSignal.throwIfAborted();
+      const preferredMode = forcedMode ?? (this.currentRootMode === "always" ? "root" : "standard");
+      const fallbackMode = !forcedMode && this.currentRootMode === "auto" ? "root" : undefined;
       const { scrcpyClient, controlMode } = await this.startScrcpyWithFallback(adb, serverPath, preferredMode, fallbackMode);
+      if (abortSignal.aborted) {
+        await scrcpyClient.close();
+        return;
+      }
       this.activeControlMode = controlMode;
       if (controlMode === "root") {
         void this.ensureMiuiAdbInputEnabled(adb);
@@ -664,7 +673,9 @@ export class ScrcpySidebarSession implements vscode.Disposable {
         }
       })();
       const videoStream = await scrcpyClient.videoStream;
+      abortSignal.throwIfAborted();
       await this.syncCurrentDeviceScreenState(adb);
+      abortSignal.throwIfAborted();
       const metadataWidth = videoStream.metadata.width ?? 0;
       const metadataHeight = videoStream.metadata.height ?? 0;
       this.streamSize = {
@@ -688,6 +699,7 @@ export class ScrcpySidebarSession implements vscode.Disposable {
         controlMode,
       };
       await this.post({ type: "stream-start", payload: startPayload });
+      abortSignal.throwIfAborted();
       await this.post({
         type: "state",
         status: "streaming",
@@ -699,13 +711,13 @@ export class ScrcpySidebarSession implements vscode.Disposable {
         this.streamSize = { width, height };
       });
 
+      abortSignal.throwIfAborted();
       const reader = videoStream.stream.getReader();
-      const abortSignal = this.scrcpyAbort.signal;
       this.videoLoop = (async () => {
         try {
           while (!abortSignal.aborted) {
             const { done, value } = await reader.read();
-            if (done || !value) {
+            if (done || !value || abortSignal.aborted) {
               break;
             }
             const data = value.data;
@@ -719,12 +731,19 @@ export class ScrcpySidebarSession implements vscode.Disposable {
             }
             const packet: VideoPacketPayload = {
               type: value.type,
-              data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+              data: data.byteLength === data.buffer.byteLength && data.buffer instanceof ArrayBuffer
+                ? data.buffer
+                : new Uint8Array(data).buffer,
               keyframe: value.type === "data" ? value.keyframe : undefined,
               pts: value.type === "data" && value.pts !== undefined ? value.pts.toString() : undefined,
             };
             this.videoPacketsSent += 1;
             void this.post({ type: "video", packet });
+          }
+        } catch (error) {
+          if (!abortSignal.aborted) {
+            this.output.appendLine(`video stream failed: ${String(error)}`);
+            void scrcpyClient.close().catch((reason) => this.output.appendLine(String(reason)));
           }
         } finally {
           reader.releaseLock();
@@ -748,8 +767,11 @@ export class ScrcpySidebarSession implements vscode.Disposable {
           return this.handleDisconnect(String(error));
         });
     } catch (error) {
-      this.output.appendLine(`connect failed: ${String(error)}`);
       await this.sleepDeviceIfLeftAwake(serial);
+      if (abortSignal.aborted) {
+        return;
+      }
+      this.output.appendLine(`connect failed: ${String(error)}`);
       if (error && typeof error === "object" && "output" in error) {
         this.output.appendLine(`scrcpy output: ${JSON.stringify((error as { output?: unknown }).output)}`);
       }
@@ -769,17 +791,20 @@ export class ScrcpySidebarSession implements vscode.Disposable {
   }
 
   private async stop(detail?: string): Promise<void> {
-    if (this.scrcpyClient) {
+    this.scrcpyAbort.abort();
+    this.webviewMessageQueue = this.webviewMessageQueue.filter((message) => message.type !== "video");
+    this.queuedVideoMessages = 0;
+    const client = this.scrcpyClient;
+    this.scrcpyClient = undefined;
+    if (client) {
       try {
-        await this.scrcpyClient.close();
-      } catch {
-        // ignore
+        await client.close();
+      } catch (error) {
+        this.output.appendLine(`scrcpy close failed: ${String(error)}`);
       }
-      this.scrcpyClient = undefined;
     }
     this.hidKeyboard = undefined;
 
-    this.scrcpyAbort.abort();
     this.scrcpyAbort = new AbortController();
     this.screenPowerOffPending = false;
     if (this.displayOffEnforceTimer) {
@@ -824,13 +849,20 @@ export class ScrcpySidebarSession implements vscode.Disposable {
     await this.post({
       type: "state",
       status: "reconnecting",
-      detail: `${serial} in ${this.config.autoReconnectDelayMs}ms`,
+      detail: `${this.config.autoReconnectDelayMs / 1000} 秒后重试 · ${serial}`,
       mode: this.activeControlMode,
     });
 
+    if (this.manuallyDisconnected) {
+      return;
+    }
+    const { signal } = this.scrcpyAbort;
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = undefined;
       const devices = await this.getDevices();
+      if (signal.aborted) {
+        return;
+      }
       const state = devices.find((device) => device.serial === serial)?.state;
       if (state !== "device") {
         this.output.appendLine(`auto reconnect skipped: ${serial} is ${state ?? "not listed"}`);
@@ -1542,6 +1574,7 @@ export class ScrcpySidebarSession implements vscode.Disposable {
 
     const currentCodec = this.currentStreamConfig.videoCodec;
     if (currentCodec === "h264") {
+      await this.stop("解码失败");
       await this.post({
         type: "error",
         message: `浏览器视频解码失败: ${detail}`,
@@ -1749,6 +1782,7 @@ export class ScrcpySidebarSession implements vscode.Disposable {
     preferredMode: "standard" | "root",
     fallbackMode?: "standard" | "root",
   ): Promise<{ scrcpyClient: AdbScrcpyClient<AdbScrcpyOptionsLatest<true>>; controlMode: "standard" | "root" }> {
+    const { signal } = this.scrcpyAbort;
     const tryModes = fallbackMode && fallbackMode !== preferredMode
       ? [preferredMode, fallbackMode]
       : [preferredMode];
@@ -1757,16 +1791,18 @@ export class ScrcpySidebarSession implements vscode.Disposable {
     let attempted = false;
 
     for (const mode of tryModes) {
+      signal.throwIfAborted();
       if (mode === "root" && !(await this.checkRoot(adb))) {
         lastError = new Error("SU/root is not available on this device");
         continue;
       }
+      signal.throwIfAborted();
       attempted = true;
 
       await this.post({
         type: "state",
         status: mode === "standard" ? "connecting" : "elevating",
-        detail: mode === "standard" ? "Trying standard control" : "Switching to root control",
+        detail: mode === "standard" ? "正在启动投屏服务…" : "正在切换到 Root 控制…",
         mode: mode === "standard" ? "standard" : "root",
       });
 
@@ -1787,6 +1823,7 @@ export class ScrcpySidebarSession implements vscode.Disposable {
       }
     }
 
+    signal.throwIfAborted();
     if (!attempted && preferredMode === "root") {
       await this.post({
         type: "state",
@@ -1820,12 +1857,27 @@ export class ScrcpySidebarSession implements vscode.Disposable {
     if (!this.webviewMessageDrainRunning) {
       this.webviewMessageDrainRunning = true;
       while (this.webviewMessageQueue.length) {
-        const next = this.webviewMessageQueue.shift();
+        let next = this.webviewMessageQueue.shift();
         if (!next) {
           continue;
         }
         if (next.type === "video") {
-          this.queuedVideoMessages = Math.max(0, this.queuedVideoMessages - 1);
+          this.queuedVideoMessages -= 1;
+          if (this.webviewMessageQueue[0]?.type === "video") {
+            const packets = [next.packet];
+            let bytes = next.packet.data.byteLength;
+            while (packets.length < 8) {
+              const item = this.webviewMessageQueue[0];
+              if (item?.type !== "video" || bytes + item.packet.data.byteLength > 512 * 1024) {
+                break;
+              }
+              packets.push(item.packet);
+              bytes += item.packet.data.byteLength;
+              this.webviewMessageQueue.shift();
+              this.queuedVideoMessages -= 1;
+            }
+            next = { type: "video-batch", packets };
+          }
         }
         try {
           await this.webview.postMessage(next);
@@ -1862,7 +1914,20 @@ export class ScrcpySidebarSession implements vscode.Disposable {
   private async persistConfig(config: Partial<StreamConfig>): Promise<void> {
     const settings = vscode.workspace.getConfiguration("scrcpySidebar");
     const entries = (Object.entries(config) as Array<[keyof StreamConfig, StreamConfig[keyof StreamConfig]]>)
-      .filter(([, value]) => value !== undefined);
+      .filter(([key, value]) => {
+        if (!StreamSettingKeys.includes(key) || typeof value !== typeof this.config[key]) {
+          throw new Error("无效的设置项");
+        }
+        if (typeof value === "number" && (!Number.isSafeInteger(value) || value < (key === "videoBitRate" ? 1000000 : 0))) {
+          throw new Error("无效的播放参数");
+        }
+        if ((key === "videoCodec" && !["h264", "h265", "av1"].includes(String(value))) ||
+            (key === "rootMode" && !["auto", "always", "never"].includes(String(value))) ||
+            (key === "audioCodec" && !["aac", "opus"].includes(String(value)))) {
+          throw new Error("无效的编码或控制模式");
+        }
+        return value !== this.config[key];
+      });
 
     this.persistingConfig = true;
     try {

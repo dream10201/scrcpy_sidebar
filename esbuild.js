@@ -6,6 +6,7 @@ const sourcemap = watch;
 async function build() {
   const common = {
     bundle: true,
+    minify: !watch,
     sourcemap,
     logLevel: "info",
   };

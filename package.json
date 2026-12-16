@@ -1,8 +1,9 @@
 {
   "name": "scrcpy-sidebar",
   "displayName": "Scrcpy Sidebar",
+  "icon": "media/logo.png",
   "description": "Display and control remote Android devices from a VS Code sidebar in code-server.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "local",
   "license": "MIT",
   "private": true,
@@ -16,7 +17,7 @@
   },
   "type": "commonjs",
   "files": [
-    "dist/**",
+    "dist/*.js",
     "media/**",
     "package.json",
     "README.md",
@@ -40,7 +41,7 @@
       "activitybar": [
         {
           "id": "scrcpySidebar",
-          "title": "Android Screen",
+          "title": "Android 投屏",
           "icon": "media/android.svg"
         }
       ]
@@ -49,7 +50,7 @@
       "scrcpySidebar": [
         {
           "id": "scrcpySidebar.view",
-          "name": "Devices",
+          "name": "Android 投屏",
           "type": "webview"
         }
       ]

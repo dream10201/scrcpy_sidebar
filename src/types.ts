@@ -72,6 +72,8 @@ export type ExtensionToWebviewMessage =
   | { type: "stream-start"; payload: StreamStartPayload }
   | { type: "stream-stop"; detail?: string }
   | { type: "video"; packet: VideoPacketPayload }
+  | { type: "video-batch"; packets: VideoPacketPayload[] }
+  | { type: "settings-saved"; error?: string }
   | { type: "error"; message: string };
 
 export type PointerPhase = "down" | "move" | "up";
@@ -82,7 +84,9 @@ export type WebviewToExtensionMessage =
   | { type: "ready" }
   | { type: "codec-support"; codecs: CodecSupport }
   | { type: "congestion"; queuedPackets: number; bufferedMs: number }
-  | { type: "select-device" }
+  | { type: "refresh-devices" }
+  | { type: "connect-device"; serial: string }
+  | { type: "connect-address"; address: string }
   | { type: "disconnect" }
   | { type: "reconnect" }
   | { type: "video-ready" }
