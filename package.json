@@ -2,9 +2,9 @@
   "name": "scrcpy-sidebar",
   "displayName": "Scrcpy Sidebar",
   "icon": "media/logo.png",
-  "description": "Display and control remote Android devices from a VS Code sidebar in code-server.",
-  "version": "0.1.1",
-  "publisher": "local",
+  "description": "Mirror and control Android devices over USB or wireless ADB in the VS Code or code-server sidebar.",
+  "version": "0.1.2",
+  "publisher": "dream10201",
   "license": "MIT",
   "private": true,
   "repository": {
@@ -18,7 +18,10 @@
   "type": "commonjs",
   "files": [
     "dist/*.js",
-    "media/**",
+    "media/android.svg",
+    "media/logo.png",
+    "media/scrcpy-server.bin",
+    "media/webview.css",
     "package.json",
     "README.md",
     "LICENSE"
@@ -29,6 +32,7 @@
   "categories": [
     "Other"
   ],
+  "keywords": ["android", "scrcpy", "adb", "screen mirroring", "code-server"],
   "activationEvents": [
     "onView:scrcpySidebar.view",
     "onCommand:scrcpySidebar.selectDevice",
@@ -85,7 +89,7 @@
         "scrcpySidebar.scrcpyServerVersion": {
           "type": "string",
           "default": "4.0",
-          "description": "scrcpy-server version downloaded during dependency installation."
+          "description": "Protocol version of the bundled scrcpy server."
         },
         "scrcpySidebar.maxFps": {
           "type": "number",
@@ -135,7 +139,7 @@
             "never"
           ],
           "default": "auto",
-          "description": "How scrcpy server should use su/root. auto starts without root and falls back to root only when input injection is denied."
+          "description": "自动模式在输入注入被拒时尝试切换到 Root。MIUI 进入 Root 模式时会尝试开启「USB 调试（安全设置）」，重启后生效且断开后保留。选择 never 可阻止此操作。"
         },
         "scrcpySidebar.screenOffOnStart": {
           "type": "boolean",
@@ -195,14 +199,13 @@
     "watch": "node esbuild.js --watch",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm run build",
-    "package": "npm run build && npx @vscode/vsce package",
-    "prepare": "npm run build",
-    "postinstall": "node node_modules/@yume-chan/fetch-scrcpy-server/bin/fetch-server.js 4.0"
+    "package": "npm run check && vsce package --no-dependencies --githubBranch master",
+    "prepare": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^24.9.1",
     "@types/vscode": "^1.90.0",
-    "@vscode/vsce": "^3.9.1",
+    "@vscode/vsce": "4.1.1",
     "esbuild": "^0.25.11",
     "typescript": "^5.9.3"
   },
@@ -210,7 +213,6 @@
     "@yume-chan/adb": "^2.6.0",
     "@yume-chan/adb-scrcpy": "^2.3.2",
     "@yume-chan/adb-server-node-tcp": "^2.5.2",
-    "@yume-chan/fetch-scrcpy-server": "^1.0.0",
     "@yume-chan/scrcpy": "^2.3.0",
     "@yume-chan/scrcpy-decoder-webcodecs": "^2.5.3"
   }

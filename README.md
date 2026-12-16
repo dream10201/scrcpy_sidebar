@@ -1,118 +1,56 @@
 # Scrcpy Sidebar
 
-一个面向 `code-server` / `VS Code Web` 的 Android 投屏侧边栏扩展。  
-它把 `scrcpy` 的视频与控制能力收进侧边栏里，适合在浏览器版 VS Code 中直接查看和操作远程设备。
+在 VS Code 或 code-server 的侧边栏里查看和操作 Android 设备。手机可以通过 USB 接入开发机，也可以通过无线 ADB 连接。视频由 [scrcpy](https://github.com/Genymobile/scrcpy) 提供，浏览器通过 WebCodecs 解码。
 
-## 特性
+![Scrcpy Sidebar 设备选择和投屏设置](media/preview.png)
 
-- 侧边栏内实时显示 Android 设备画面
-- 首页自动列出 ADB 设备，支持手动刷新和调试授权提示
-- 支持多设备筛选，也支持直接输入 `IP` / `IP:PORT` 进行 `adb connect`
-- 支持点击、拖拽、长按、滑动等基础触控
-- 选择设备后点击「开始投屏」，顶栏可断开连接
-- 自动重连
-- 支持 `su` / root 控制模式
-- 支持 scrcpy 4.0 Keep active，并保留 Flex display 手动开关
-- 支持右键映射为返回键
-- 侧边栏可选择画质预设、调整高级参数和设备行为
+> **MIUI 用户请在连接前确认**
+>
+> 进入 Root 控制模式后，扩展会尝试自动开启手机的「USB 调试（安全设置）」。此更改在断开后仍然保留，重启手机后生效。默认的自动模式也可能触发此操作。若不希望修改，请在首次连接前将 `scrcpySidebar.rootMode` 设为 `never`。禁用 Root 不会撤销已生效的更改。
 
-## 适用场景
+## 连接设备
 
-- 在 `code-server` 中远程调试 Android App
-- 云服务器 / NAS / 远端开发机上的 Android 设备联调
-- 需要在一个浏览器标签页里同时写代码和看设备画面
+1. 在扩展运行的主机上启动 ADB 服务。用 USB 连接时，在手机上开启 USB 调试并允许该主机连接。
+2. 打开活动栏的「Android 投屏」，在设备列表中选择手机。无线连接需先完成配对，再输入调试地址 `IP:端口`，省略端口时使用 `5555`。
+3. 点击「开始投屏」。使用鼠标点击、拖动或滚动，右键返回。底部提供返回、主页、最近任务和电源键。
+4. 点击画面后可使用键盘输入。按 Ctrl+V 或 ⌘V 可将主机剪贴板中的文本粘贴到手机。点击顶栏的停止按钮断开连接。
 
-## 技术方案
+需要支持 Node.js 扩展宿主的 VS Code 1.90 或更高版本，或兼容的 code-server。使用浏览器时，需要支持 WebCodecs 的安全上下文，例如 HTTPS 或 localhost。仅有浏览器、无 Node.js 扩展宿主的环境无法运行此扩展。
 
-项目当前采用：
+若设备接在另一台主机上，可设置 `scrcpySidebar.adbHost` 和 `scrcpySidebar.adbPort`。远程窗口中的 localhost 指扩展宿主所在的机器。
 
-- `@yume-chan/adb-server-node-tcp`
-- `@yume-chan/adb-scrcpy`
-- `@yume-chan/scrcpy-decoder-webcodecs`
-- 官方 `scrcpy-server 4.0`
+## 画质与控制
 
-说明：
+- 「投屏设置」提供省流、均衡、高清三种预设。「高级参数」可调整帧率、最长边、码率、缓冲、编码和控制权限。点击「应用设置」保存。
+- 默认使用 H.264，帧率上限为 30 FPS，最长边为 1280 px，码率为 4 Mbps，客户端缓冲为 20 ms。持续拥塞时会自动降低画质并重连。
+- 开启虚拟显示后，连接时可选择应用，画面大小跟随侧边栏变化。
+- 默认使用标准控制，输入注入被拒时会尝试切换到 `su`。若要禁用 Root 控制，请将 `scrcpySidebar.rootMode` 设为 `never`。
+- 实验性音频功能仅采集设备音频，暂不支持在浏览器中播放。
 
-- 设备端实际运行的是官方 `Genymobile/scrcpy` server
-- 扩展端负责 ADB 连接、scrcpy 会话管理、视频转发和 webview 交互
-- 浏览器端依赖 `WebCodecs` 解码视频
+## 设备与隐私
 
-## 环境要求
+- 投屏期间，设备复制的文本会同步到主机剪贴板，可能覆盖原有内容。
+- 默认会在采集前唤醒处于休眠状态的手机，收到视频后关闭真机屏幕，断开后熄屏。可在「投屏设置」中调整。
+- 默认启用 UHID 硬件键盘。注册成功后，扩展会关闭手机的「使用实体键盘时显示虚拟键盘」选项。可在连接前关闭 `scrcpySidebar.uhidKeyboard`。
+- 为兼容早期版本，连接时会将 Android 的 `stay_on_while_plugged_in=7` 恢复为 `0`，将 `screen_off_timeout=86400000` 恢复为 `30000`。断开后这些设置仍然生效。
 
-- 已安装并启动 `adb server`
-- `code-server` 运行在支持普通 Node Extension Host 的环境
-- 浏览器支持 `WebCodecs`
-- 若设备厂商限制输入注入，可选开启 root / `su`
+## 安装与升级
 
-## 快速开始
+正式版扩展 ID 为 `dream10201.scrcpy-sidebar`。也可从 [GitHub Releases](https://github.com/dream10201/scrcpy_sidebar/releases) 下载 VSIX，通过「从 VSIX 安装」安装。
 
-```bash
-npm install
-npm run build
-```
+使用过本地版 `local.scrcpy-sidebar` 的用户，请先禁用旧版，再启用正式版，避免两个扩展同时注册投屏视图。原有 `scrcpySidebar.*` 设置可继续使用。
 
-开发模式：
+## 开发
 
-```bash
+使用 Node.js 22 或更高版本。
+
+```sh
+npm ci
 npm run watch
 ```
 
-然后在 `code-server` 中执行：
+运行 `npm run package` 执行类型检查、构建并生成 VSIX。仓库已包含 [scrcpy-server 4.0](https://github.com/Genymobile/scrcpy/releases/tag/v4.0)。
 
-```text
-Developer: Reload Window
-```
+## 许可证
 
-## 打包
-
-```bash
-npm run build
-npx @vscode/vsce package
-```
-
-生成产物：
-
-- `scrcpy-sidebar-<version>.vsix`
-
-扩展包仅包含运行所需文件：
-
-- `dist/*.js`
-- `media/**`
-- `package.json`
-- `README.md`
-- `LICENSE`
-
-## 设置项
-
-侧边栏的「投屏设置」提供省流、均衡、高清三种预设。「高级参数」可调整帧率、最长边、码率、缓冲、编码和控制权限。点击「应用设置」保存到用户设置。单独调整缓冲或自动降画质开关时无需重连。
-
-- 默认使用 H.264，帧率上限为 30 FPS，最长边为 1280 px，码率为 4 Mbps，客户端缓冲为 20 ms。
-- 默认启用自动降画质，持续拥塞时降低画质并重连。
-- 默认先使用标准控制，仅在输入注入被拒时尝试切换到 `su`。
-- 默认启用保持唤醒。真机熄屏时会短暂唤醒设备以启动采集，收到首个视频数据包后请求关闭真机屏幕，断开后熄屏。
-- 虚拟显示默认关闭。开启后，选择设备时会提示选择应用，虚拟显示尺寸跟随侧边栏变化。
-
-在 VS Code 设置中搜索 `scrcpySidebar` 可查看完整设置。更改 ADB 地址、端口或 scrcpy-server 版本会重建会话。
-
-## GitHub Actions
-
-仓库内置 `build-extension` 工作流，用于：
-
-- 安装依赖
-- 执行 `typecheck`
-- 执行构建
-- 打包 `.vsix`
-- 上传构建产物
-
-你可以在 GitHub Actions 页面直接下载生成的 `.vsix`。
-
-## 已知说明
-
-- `H.265` / `AV1` 在部分浏览器 webview 中可能无法稳定解码，因此默认仍为 `H.264`
-- 实验性音频功能仅采集设备音频，暂不支持在浏览器中播放
-- `scrcpySidebar.scrcpyServerVersion` 应与打包进 `media/scrcpy-server.bin` 的版本保持一致；默认安装脚本会下载 `4.0`
-- 多个 `code-server` 标签页可能各自启动独立 extension host，因此仍可能出现多会话并行
-
-## License
-
-MIT
+扩展源码采用 MIT 许可证。随包分发的 scrcpy-server 采用 Apache-2.0 许可证。第三方版权声明见 [LICENSE](LICENSE)。

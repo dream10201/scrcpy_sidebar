@@ -1,0 +1,94 @@
+name: publish
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.repository == 'dream10201/scrcpy_sidebar' && github.event.created
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Verify release tag
+        run: |
+          version=$(node -p "require('./package.json').version")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$version" ]]
+      - run: npm ci --ignore-scripts
+      - run: npm run package
+      - uses: actions/upload-artifact@v7
+        with:
+          name: scrcpy-sidebar-vsix
+          path: "*.vsix"
+          if-no-files-found: error
+
+  github-release:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: scrcpy-sidebar-vsix
+      - run: gh release create "$GITHUB_REF_NAME" ./*.vsix --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "Scrcpy Sidebar $GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  marketplace:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@v8
+        with:
+          name: scrcpy-sidebar-vsix
+      - run: npx vsce publish --oidc --skip-duplicate --packagePath ./*.vsix
+
+  open-vsx:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: scrcpy-sidebar-vsix
+      - run: npm install --global --ignore-scripts ovsx@1.5.0
+      - name: Publish to Open VSX
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          : "${OVSX_PAT:?Set the OVSX_PAT repository secret}"
+          status=$(curl -sS -o /dev/null -w '%{http_code}' https://open-vsx.org/api/dream10201)
+          if [[ "$status" == 404 ]]; then
+            ovsx create-namespace dream10201
+          elif [[ "$status" != 200 ]]; then
+            echo "Open VSX namespace lookup failed (HTTP $status)" >&2
+            exit 1
+          fi
+          ovsx publish --skip-duplicate ./*.vsix
